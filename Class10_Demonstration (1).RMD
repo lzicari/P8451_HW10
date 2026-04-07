@@ -1,0 +1,225 @@
+---
+title: "HW10"
+date: " 4/7/2026 "
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## Demonstrate Interaction using Regression Models and Tree-based Methods using Exposome Data from HELIX
+
+## Load .Rdata file and merge into single data frame
+
+```{r dataprep}
+library(tidyverse)
+library(caret)
+library(rpart.plot)
+library(knitr)
+library(dplyr)
+library(corrplot)
+
+#Load data using path of where file is stored
+load("exposome.RData")
+
+#Merge all data frames into a single data frame. FYI, this is just a shortcut by combining baseR with piping from tidyverse. There are other ways of merging across three data frames that are likely more elegant.
+
+studydata<-merge(exposome,phenotype,by="ID") %>% merge(covariates, by="ID")
+
+#Strip off ID Variable
+studydata$ID<-NULL
+
+#Partition data for use in demonstration
+set.seed(123)
+train.indices<-createDataPartition(y=studydata$e3_bw,p=0.7,list=FALSE)
+train.data<-studydata[train.indices, ]
+test.data<-studydata[-train.indices, ]
+```
+
+---
+
+## Step 1: Data Exploration of Training Data
+
+
+```{r}
+target_exposures <- c("h_abs_ratio_preg_Log", "h_no2_ratio_preg_Log", "h_pm10_ratio_preg_None", "h_pm25_ratio_preg_None", "e3_bw")
+
+# 1. Summary of Continuous Exposures
+
+expo_summary <- summary(train.data[, target_exposures])
+
+kable(expo_summary, 
+      caption = "Summary Statistics for Selected Environmental Exposures",
+      align = "l")
+
+# 2. Summary of Birthweight
+summary(phenotype$e3_bw) 
+
+
+colMeans(is.na(train.data[, target_exposures])) * 100
+```
+
+5 Target variables were selected, 4 of which were exposures during pregnancy and the last was birth weight. The exposures selected were exposures to: particulate matter absorption, NO2 exposure, PM10 exposure and PM2.5 exposure. The median, min, max and Mean were calculated for these variables. Misingness was assessed and was found to be 0% for all target variables. 
+
+```{r}
+# Calculate the correlation matrix
+cor_matrix <- cor(train.data[, target_exposures], use = "complete.obs")
+
+corrplot(cor_matrix, 
+         method = "color", 
+         type = "upper",
+         order = "hclust",       
+         addCoef.col = "black",  
+         tl.col = "black",       
+         tl.srt = 45,
+         diag = FALSE)          
+```
+
+Correlations were plotted to assess colinnearity between exposures. Interestingly, exposure to NO2 was highly correlated (0.65) to higher rates of particulate matter absorption. Birth weight had a negative correlation with PM10 exposure during pregnancy and was essentially not correlated at all with other exposures. 
+
+---
+
+## Step 2: Research Question
+
+
+To what extent does prenatal exposure to ambient air pollutants (specifically $NO_2$ and $PM_{10}$) predict birth weight, and does $NO_2$ modify the association between particulate matter absorption and fetal growth?
+
+---
+
+## Step 3: Implement pipeline to address research question
+
+You only need to implement a single algorithm to address your research question.Tune hyperparameters to obtain optimal model in training then evaluate in test set.
+
+```{r algorithm}
+library(caret)
+library(randomForest)
+```
+
+```{r}
+ctrl <- trainControl(method = "cv", number = 10)
+
+# Define the tuning grid
+tune_grid <- expand.grid(mtry = c(1, 2, 3, 4)) 
+
+# Train the Ensemble Model (Random Forest)
+set.seed(123)
+rf_model <- train(
+  e3_bw ~ h_abs_ratio_preg_Log + h_no2_ratio_preg_Log + 
+          h_pm10_ratio_preg_None + h_pm25_ratio_preg_None, 
+  data = train.data,
+  method = "rf",
+  trControl = ctrl,
+  tuneGrid = tune_grid,
+  importance = TRUE,
+  na.action = na.omit
+)
+
+# View the optimal model parameters
+print(rf_model)
+
+# Plot Variable Importance
+plot(varImp(rf_model), main = "Variable Importance: Air Pollution & Birth Weight")
+```
+
+
+
+A Random Forest ensemble model was used to test the predictive research question to balance flexibility with interpretability. 
+
+mtry = 1 was the tuning parameter for the best model ($R^2 = 0.037$ and $RMSE = 498.3$) further showing that the variables were correlated amongst one another so the tree had to separate each one out individually. In lay terms, this means that the model was off by an average of 498g for a given birthweight which is not an insignificant amount.
+
+This Random Forest model will be compared to a linear model that allows for direct evaluation of interactions to assess if $NO_2$ modifies the association between particulate matter absorption and fetal growth. Training RMSE will be compared to select the optimal model to use on the test data
+
+
+## Creating Models to examine interactions and compare predictive power to RF
+```{r}
+# Model 1: Main effects only (No interaction)
+# Assessing if NO2 and PM Absorbance independently predict birth weight
+model.1 <- glm(e3_bw ~ h_no2_ratio_preg_Log + h_abs_ratio_preg_Log + 
+               h_pm10_ratio_preg_None + h_pm25_ratio_preg_None, 
+               data = train.data) 
+summary(model.1)
+
+# Model 2a: Specific Interaction Term
+model.2a <- glm(e3_bw ~ h_pm10_ratio_preg_None + h_pm25_ratio_preg_None + 
+                h_no2_ratio_preg_Log * h_abs_ratio_preg_Log, 
+                data = train.data)
+summary(model.2a)
+
+# Model 2b: All two-way interactions between your 4 air pollutants
+model.2b <- glm(e3_bw ~ (h_no2_ratio_preg_Log + h_abs_ratio_preg_Log + 
+                         h_pm10_ratio_preg_None + h_pm25_ratio_preg_None)^2, 
+                data = train.data)
+summary(model.2b)
+
+# Model 3: Elastic Net with all possible interactions
+set.seed(123)
+model.3 <- train(
+  e3_bw ~ (h_no2_ratio_preg_Log + h_abs_ratio_preg_Log + 
+           h_pm10_ratio_preg_None + h_pm25_ratio_preg_None)^2, 
+  data = train.data, 
+  preProcess = "scale", 
+  method = "glmnet",
+  trControl = trainControl("cv", number = 5),
+  tuneLength = 10,
+  na.action = na.omit
+)
+
+# Examine which coefficients were kept by the model
+coef(model.3$finalModel, model.3$bestTune$lambda)
+
+train_rmse <- model.3$results %>%
+  filter(alpha == model.3$bestTune$alpha, 
+         lambda == model.3$bestTune$lambda) %>%
+  select(RMSE)
+
+print(train_rmse)
+```
+
+Elastic Net kept the following interactions:
+No2 exposure x PM absorption 
+NO2 x PM2.5 exposure 
+No2 x PM10 exposure
+PM abosprtion x PM2.5 exposure
+
+All Betas except for the interaction between PM abosprtion x PM2.5 exposure were negative meaning that these interactions synergisticly lead to lower birth weights. The combined presence of these exposures lead to negative outcomes on birthweight 
+
+## Model Comparison
+
+```{r}
+# Extracting Best Training Metrics for Random Forest
+rf_train_perf <- rf_model$results %>%
+  filter(mtry == rf_model$bestTune$mtry)
+
+# Extracting  Best Training Metrics for Elastic Net
+en_train_perf <- model.3$results %>%
+  filter(alpha == model.3$bestTune$alpha, 
+         lambda == model.3$bestTune$lambda)
+
+# Training Comparison Table
+model_comparison_train <- data.frame(
+  Model = c("Random Forest (Ensemble)", "Elastic Net (Interactions)"),
+  Train_RMSE = c(rf_train_perf$RMSE, en_train_perf$RMSE),
+  Train_Rsquared = c(rf_train_perf$Rsquared, en_train_perf$Rsquared),
+  Train_MAE = c(rf_train_perf$MAE, en_train_perf$MAE)
+)
+
+
+kable(model_comparison_train, 
+      digits = 3, 
+      caption = "Comparison of Training (CV) Performance: Predicting Birth Weight (e3_bw)",
+      col.names = c("Model Type", "Train RMSE (grams)", "Train R-Squared", "Train MAE (grams)"))
+
+```
+
+This comparison unveils that the Elastic Net model with all 2-way interactions was the superior model as it had the lowest RMSE. We will therefore apply this model to the test set to assess its predictive power on new data. 
+
+```{r}
+model.3.pred <- predict(model.3, test.data)
+
+postResample(pred = model.3.pred, obs = test.data$e3_bw)
+```
+
+The elastic net model yielded an $RMSE = 528.3$ and $R^2 = 0.027$. These results are relatively similar to the training RMSE and $R^2$ indicating that the model is stable and generalized well to the test set.
+
+Further modeling should include more maternal demographic, physical and behavioral variables like age, SES, smoking status and more. 
